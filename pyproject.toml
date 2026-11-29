@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "company-agent-control-plane"
 version = "0.1.0"
 description = "Generic Company Agent control plane, persistent workspaces, and DSH execution"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Lanzxr" }]
 requires-python = ">=3.11"
 dependencies = ["websockets>=12,<17", "cryptography>=42,<52", "tzdata>=2025.2; sys_platform == 'win32'"]
 
