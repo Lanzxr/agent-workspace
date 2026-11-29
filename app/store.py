@@ -236,6 +236,17 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS knowledge_sources_scope_idx ON knowledge_sources(scope_type, scope_id);
             CREATE INDEX IF NOT EXISTS knowledge_sources_event_idx ON knowledge_sources(event_id);
+            CREATE TABLE IF NOT EXISTS knowledge_workspace_bindings (
+                content_hash TEXT NOT NULL REFERENCES knowledge_documents(content_hash),
+                workspace_slug TEXT NOT NULL,
+                scope_type TEXT NOT NULL,
+                scope_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ready',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(content_hash, workspace_slug)
+            );
+            CREATE INDEX IF NOT EXISTS knowledge_workspace_bindings_slug_idx
+                ON knowledge_workspace_bindings(workspace_slug, status);
             CREATE TABLE IF NOT EXISTS knowledge_grants (
                 grant_hash TEXT PRIMARY KEY,
                 event_id TEXT NOT NULL,

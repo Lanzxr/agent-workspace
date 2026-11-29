@@ -46,6 +46,8 @@ class AnythingLLMApiContractTests(unittest.TestCase):
                     self._reply({"workspace": {"slug": value["name"]}})
                 elif self.path == "/api/v1/document/upload":
                     self._reply({"success": True, "documents": [{"location": "custom-documents/hash.txt"}]})
+                elif self.path.endswith("/update-embeddings"):
+                    self._reply({"workspace": {"slug": self.path.split("/")[4]}})
                 elif self.path == "/api/v1/workspace/company-agent-library/vector-search":
                     self._reply({"results": [{"id": "chunk-1", "text": "retrieved evidence",
                                                "metadata": {"docSource": "custom-documents/ca-" + "a" * 64 + "-notes.txt",
@@ -77,11 +79,22 @@ class AnythingLLMApiContractTests(unittest.TestCase):
         results = self.client.search("company-agent-library", "meeting", limit=4)
         self.assertEqual(results[0]["text"], "retrieved evidence")
         self.assertEqual(self.client.health()["status"], 200)
+        self.client.update_workspace_embeddings(
+            "company-agent-internal",
+            adds=["custom-documents/hash.txt"],
+            deletes=[],
+        )
+        self.client.update_workspace_embeddings(
+            "company-agent-internal",
+            adds=[],
+            deletes=["custom-documents/hash.txt"],
+        )
 
         paths = [path for _, path, _, _ in self.received]
         self.assertIn("/api/v1/workspaces", paths)
         self.assertIn("/api/v1/workspace/new", paths)
         self.assertIn("/api/v1/document/upload", paths)
+        self.assertIn("/api/v1/workspace/company-agent-internal/update-embeddings", paths)
         self.assertIn("/api/v1/workspace/company-agent-library/vector-search", paths)
         for method, path, headers, body in self.received:
             if path.startswith("/api/v1/"):

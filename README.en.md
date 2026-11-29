@@ -126,7 +126,7 @@ For full production deployment on **Ubuntu 24.04 / WSL2 / Linux VPS** (including
 - [x] Dual enterprise IM channels (WeCom WSS + QQ) with ambient group listening and chunked file delivery
 - [x] Tool Forge end-to-end closed loop for offline `python_plugin` / `shared_script` and networked `http_api` tools
 - [x] Loopback Web Console with hot-reload model/channel settings and primary/fallback model failover
-- [ ] **Multi-Workspace Knowledge Sharding**: physical vector workspace isolation per permission tier to eliminate Top-K starvation
+- [x] **Multi-Workspace Knowledge Sharding**: physical vector workspace isolation per permission tier to eliminate Top-K starvation
 - [ ] **Prompt-Injection-Resistant Structured Long-Term Memory**: scoped persistent memory buckets updated strictly from trusted instructions/corrections
 - [ ] **Per-Call Confirmation Gates for `mutating` Tools** and progressive SOP skill disclosure
 - [ ] **One-Click Docker Compose Packaging** & cgroup resource quotas for sandboxes

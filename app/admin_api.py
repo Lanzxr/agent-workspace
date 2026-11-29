@@ -368,6 +368,10 @@ def make_handler(plane: ControlPlane, data_directory: Path, token: str,
                 if not share_id:
                     raise ValueError("share_id is required")
                 return self._send(200, {"removed": knowledge_service.unshare_item(share_id)})
+            if path == "/api/knowledge/reconcile-workspaces" and method == "POST":
+                if knowledge_service is None:
+                    raise ValueError("knowledge service is not configured")
+                return self._send(200, knowledge_service.reconcile_workspace_bindings())
             if path == "/api/users" and method == "GET":
                 identities = IdentityRegistry(plane.store)
                 return self._send(200, {

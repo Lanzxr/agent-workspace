@@ -1,5 +1,10 @@
+# Copyright 2026 Lanzxr
+# Licensed under the Company Agent Open Source License (Apache-2.0 with Additional Conditions).
+# See LICENSE and NOTICE in the repository root for full terms.
+
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import os
@@ -61,9 +66,111 @@ class KnowledgeService:
             pass
         self.client = client or AnythingLLMClient(settings.base_url, settings.api_key,
                                                   timeout=settings.parse_timeout_seconds)
-        self.workspace_slug = f"{settings.workspace_prefix}-library"
+        self.workspace_slug = f"{settings.workspace_prefix.lower()}-library"
         self._ingest_lock = threading.Lock()
         self._grant_lock = threading.Lock()
+
+    def workspace_slug_for_scope(self, scope_type: str, scope_id: str, *, sensitive: bool = False) -> str:
+        """Map a logical permission scope to its physically isolated AnythingLLM workspace slug."""
+        prefix = self.settings.workspace_prefix.lower()
+        if sensitive:
+            return f"{prefix}-admin-sensitive"
+        if scope_type == "internal":
+            return f"{prefix}-internal"
+        if scope_type == "group":
+            digest = hashlib.sha256(f"group:{scope_id}".encode("utf-8")).hexdigest()[:12]
+            return f"{prefix}-grp-{digest}"
+        if scope_type == "direct":
+            digest = hashlib.sha256(f"direct:{scope_id}".encode("utf-8")).hexdigest()[:12]
+            return f"{prefix}-dm-{digest}"
+        return f"{prefix}-internal"
+
+    def _record_workspace_binding(
+        self,
+        content_hash: str,
+        workspace_slug: str,
+        *,
+        scope_type: str,
+        scope_id: str,
+        status: str = "ready",
+    ) -> None:
+        now = _now()
+        with self.store.transaction() as connection:
+            connection.execute(
+                "INSERT INTO knowledge_workspace_bindings(content_hash,workspace_slug,scope_type,scope_id,status,updated_at) "
+                "VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(content_hash,workspace_slug) DO UPDATE SET "
+                "scope_type=excluded.scope_type,scope_id=excluded.scope_id,status=excluded.status,updated_at=excluded.updated_at",
+                (content_hash, workspace_slug, scope_type, scope_id, status, now),
+            )
+
+    def _delete_workspace_binding(self, content_hash: str, workspace_slug: str) -> None:
+        with self.store.transaction() as connection:
+            connection.execute(
+                "DELETE FROM knowledge_workspace_bindings WHERE content_hash=? AND workspace_slug=?",
+                (content_hash, workspace_slug),
+            )
+
+    def _mount_document_to_workspace(
+        self,
+        content_hash: str,
+        location: str,
+        workspace_slug: str,
+        *,
+        scope_type: str,
+        scope_id: str,
+    ) -> bool:
+        existing = self.store.fetchone(
+            "SELECT status FROM knowledge_workspace_bindings WHERE content_hash=? AND workspace_slug=?",
+            (content_hash, workspace_slug),
+        )
+        if existing is not None and existing["status"] == "ready":
+            return False
+        updater = getattr(self.client, "update_workspace_embeddings", None)
+        if callable(updater):
+            updater(workspace_slug, adds=[location])
+        else:
+            self.client.ensure_workspace(workspace_slug)
+        self._record_workspace_binding(
+            content_hash,
+            workspace_slug,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            status="ready",
+        )
+        return True
+
+    def _unmount_document_from_workspace(self, content_hash: str, location: str, workspace_slug: str) -> bool:
+        existing = self.store.fetchone(
+            "SELECT 1 FROM knowledge_workspace_bindings WHERE content_hash=? AND workspace_slug=?",
+            (content_hash, workspace_slug),
+        )
+        if existing is None:
+            return False
+        updater = getattr(self.client, "update_workspace_embeddings", None)
+        if callable(updater) and location:
+            updater(workspace_slug, deletes=[location])
+        self._delete_workspace_binding(content_hash, workspace_slug)
+        return True
+
+    def _quarantine_sensitive_document(self, content_hash: str, location: str) -> None:
+        """Ensure a sensitive document is unmounted from any non-admin room and isolated in admin-sensitive."""
+        admin_slug = self.workspace_slug_for_scope("admin", "admin", sensitive=True)
+        rows = self.store.fetchall(
+            "SELECT workspace_slug FROM knowledge_workspace_bindings WHERE content_hash=?",
+            (content_hash,),
+        )
+        for row in rows:
+            slug = str(row["workspace_slug"])
+            if slug != admin_slug:
+                self._unmount_document_from_workspace(content_hash, location, slug)
+        self._mount_document_to_workspace(
+            content_hash,
+            location,
+            admin_slug,
+            scope_type="admin_sensitive",
+            scope_id="admin",
+        )
 
     def ingest_file(self, event: Event, index: int, path: Path, original_filename: str) -> dict[str, Any]:
         scope_type, scope_id = self.scope_for_event(event)
@@ -75,9 +182,14 @@ class KnowledgeService:
         sensitive = detected.sensitive or _contains_secret_assignments(path, original_filename)
         now = _now()
         source_id = f"{event.event_id}:{index}:{digest[:16]}"
-        self.client.ensure_workspace(self.workspace_slug)
         original_path = self._store_original(path, digest)
         with self._ingest_lock:
+            previously_sensitive = digest in self._sensitive_hashes()
+            effective_sensitive = sensitive or previously_sensitive
+            target_scope_type = "admin_sensitive" if effective_sensitive else scope_type
+            target_scope_id = "admin" if effective_sensitive else scope_id
+            target_slug = self.workspace_slug_for_scope(scope_type, scope_id, sensitive=effective_sensitive)
+            self.client.ensure_workspace(target_slug)
             row = self.store.fetchone(
                 "SELECT engine_type,document_id,status,anythingllm_location,original_path "
                 "FROM knowledge_documents WHERE content_hash=?", (digest,)
@@ -113,27 +225,52 @@ class KnowledgeService:
                     connection.execute("UPDATE knowledge_documents SET status='uploading',error=NULL,updated_at=? "
                                        "WHERE content_hash=?", (_now(), digest))
                 try:
-                    location = self._upload_index_file(path, detected.filename, digest, sensitive)
+                    location = self._upload_index_file(
+                        path,
+                        detected.filename,
+                        digest,
+                        effective_sensitive,
+                        target_workspace=target_slug,
+                    )
                     status = "ready"
                     with self.store.transaction() as connection:
                         connection.execute("UPDATE knowledge_documents SET anythingllm_location=?,original_path=?,"
                                            "engine_type='anythingllm',status='ready',error=NULL,updated_at=? "
                                            "WHERE content_hash=?", (location, str(original_path), _now(), digest))
+                    self._record_workspace_binding(
+                        digest,
+                        target_slug,
+                        scope_type=target_scope_type,
+                        scope_id=target_scope_id,
+                        status="ready",
+                    )
                 except Exception as error:
                     with self.store.transaction() as connection:
                         connection.execute("UPDATE knowledge_documents SET status='failed',error=?,updated_at=? "
                                            "WHERE content_hash=?", (type(error).__name__, _now(), digest))
                     raise
+            elif location:
+                if effective_sensitive:
+                    self._quarantine_sensitive_document(digest, str(location))
+                else:
+                    self._mount_document_to_workspace(
+                        digest,
+                        str(location),
+                        target_slug,
+                        scope_type=target_scope_type,
+                        scope_id=target_scope_id,
+                    )
             with self.store.transaction() as connection:
                 connection.execute(
                     "INSERT OR IGNORE INTO knowledge_sources(source_id,event_id,content_hash,scope_type,scope_id,"
                     "actor_id,filename,sensitive,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (source_id, event.event_id, digest, scope_type, scope_id, event.actor_id,
-                     Path(original_filename).name[:180], int(sensitive), now),
+                     Path(original_filename).name[:180], int(effective_sensitive), now),
                 )
         return {"document_id": document_id, "content_hash": digest, "status": status,
                 "filename": Path(original_filename).name[:180], "size_bytes": size,
-                "content_type": detected.content_type, "sensitive": sensitive}
+                "content_type": detected.content_type, "sensitive": effective_sensitive,
+                "workspace": target_slug}
 
     def preserve_original_file(self, event: Event, index: int, path: Path,
                                original_filename: str) -> dict[str, Any]:
@@ -215,8 +352,17 @@ class KnowledgeService:
             partial.unlink(missing_ok=True)
         return target
 
-    def _upload_index_file(self, source: Path, filename: str, digest: str, redact_all_values: bool) -> str:
-        self.client.ensure_workspace(self.workspace_slug)
+    def _upload_index_file(
+        self,
+        source: Path,
+        filename: str,
+        digest: str,
+        redact_all_values: bool,
+        *,
+        target_workspace: str | None = None,
+    ) -> str:
+        workspace_slug = target_workspace or self.workspace_slug
+        self.client.ensure_workspace(workspace_slug)
         with tempfile.TemporaryDirectory(prefix="company-agent-index-") as temporary:
             indexed_file = source
             parser_extension = Path(filename).suffix.lower()
@@ -227,7 +373,7 @@ class KnowledgeService:
                 else:
                     _redact_text_file(source, indexed_file, filename=filename,
                                       redact_all_values=redact_all_values)
-            return self.client.upload_document(indexed_file, filename, workspaces=[self.workspace_slug],
+            return self.client.upload_document(indexed_file, filename, workspaces=[workspace_slug],
                                                source_hash=digest, parser_extension=parser_extension if
                                                parser_extension not in TEXT_EXTENSIONS else ".txt")
 
@@ -248,6 +394,77 @@ class KnowledgeService:
             )
         return token
 
+    def _target_workspaces_for_search(
+        self,
+        allowed: dict[str, dict[str, Any]],
+        policy: dict[str, Any],
+        *,
+        limit: int,
+    ) -> list[tuple[str, int]]:
+        """Determine the exact isolated AnythingLLM workspace(s) and topN to search for this session."""
+        hashes = list(allowed.keys())
+        if not hashes:
+            return []
+        placeholders = ",".join("?" for _ in hashes)
+        binding_rows = self.store.fetchall(
+            f"SELECT content_hash,workspace_slug,scope_type,scope_id FROM knowledge_workspace_bindings "
+            f"WHERE status='ready' AND content_hash IN ({placeholders})",
+            hashes,
+        )
+        bound_hashes: set[str] = set()
+        bound_slugs: set[str] = set()
+        for row in binding_rows:
+            bound_hashes.add(str(row["content_hash"]))
+            bound_slugs.add(str(row["workspace_slug"]))
+
+        admin_sensitive_slug = self.workspace_slug_for_scope("admin", "admin", sensitive=True)
+        internal_slug = self.workspace_slug_for_scope("internal", "company", sensitive=False)
+        own_slugs = {
+            self.workspace_slug_for_scope(st, sid, sensitive=False)
+            for st, sid in policy["own_scopes"]
+        }
+
+        permitted_slugs: set[str] = set()
+        if policy["is_admin"]:
+            permitted_slugs = set(bound_slugs)
+        elif policy["can_read_internal"]:
+            internal_ids, disabled_client_ids = self._group_tier_sets()
+            upgraded_group_slugs = {
+                self.workspace_slug_for_scope("group", gid, sensitive=False) for gid in internal_ids
+            }
+            if policy["downward_compat"]:
+                blocked_client_slugs = {
+                    self.workspace_slug_for_scope("group", gid, sensitive=False)
+                    for gid in disabled_client_ids
+                } - own_slugs
+                permitted_slugs = {
+                    slug for slug in bound_slugs
+                    if slug != admin_sensitive_slug and slug not in blocked_client_slugs
+                }
+            else:
+                permitted_slugs = ({internal_slug} | own_slugs | upgraded_group_slugs) & bound_slugs
+        else:
+            # Strict Room Ceiling: L1 client groups and normal DMs query ONLY their own isolated workspace.
+            permitted_slugs = own_slugs & bound_slugs
+
+        def _slug_priority(slug: str) -> tuple[int, str]:
+            if slug in own_slugs:
+                return (0, slug)
+            if slug == internal_slug:
+                return (1, slug)
+            if slug == admin_sensitive_slug:
+                return (2, slug)
+            return (3, slug)
+
+        plan: list[tuple[str, int]] = [(slug, limit) for slug in sorted(permitted_slugs, key=_slug_priority)]
+
+        # Backward compatibility: if any authorized document predates workspace sharding (no binding rows yet),
+        # also fall back to the legacy single workspace with over-fetched topN.
+        has_unmigrated = any(doc_hash not in bound_hashes for doc_hash in hashes)
+        if has_unmigrated and self.workspace_slug not in permitted_slugs:
+            plan.append((self.workspace_slug, max(limit * 4, 24)))
+        return plan
+
     def search_with_grant(self, token: str, query: str, *, limit: int = 8) -> dict[str, Any]:
         if not isinstance(query, str) or not query.strip() or len(query) > 2000:
             raise ValueError("query must contain 1 to 2000 characters")
@@ -259,25 +476,52 @@ class KnowledgeService:
         if not allowed:
             results: list[dict[str, Any]] = []
         else:
-            chunks = self.client.search(self.workspace_slug, query.strip(), limit=limit)
-            results = []
-            for chunk in chunks:
+            query_text = query.strip()
+            search_plan = self._target_workspaces_for_search(allowed, grant["policy"], limit=limit)
+            raw_chunks: list[dict[str, Any]] = []
+            if len(search_plan) == 1:
+                slug, top_n = search_plan[0]
+                raw_chunks = self.client.search(slug, query_text, limit=top_n)
+            elif len(search_plan) > 1:
+                max_workers = min(4, len(search_plan))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [
+                        pool.submit(self.client.search, slug, query_text, limit=top_n)
+                        for slug, top_n in search_plan
+                    ]
+                    for future in futures:
+                        raw_chunks.extend(future.result())
+
+            deduped: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for chunk in raw_chunks:
                 content_hash = _chunk_hash(chunk)
                 if content_hash not in allowed:
                     continue
                 source = allowed[content_hash]
                 metadata = chunk.get("metadata") if isinstance(chunk.get("metadata"), dict) else {}
-                results.append({
+                chunk_id = str(chunk.get("id") or chunk.get("chunk_id") or "")[:200]
+                content_text = str(chunk.get("text") or chunk.get("content") or "")[:6000]
+                score = _score(chunk)
+                item = {
                     "document_id": content_hash,
                     "filename": source["filename"],
-                    "chunk_id": str(chunk.get("id") or chunk.get("chunk_id") or "")[:200],
+                    "chunk_id": chunk_id,
                     "location": _chunk_location(metadata),
-                    "content": str(chunk.get("text") or chunk.get("content") or "")[:6000],
+                    "content": content_text,
                     "source": str(metadata.get("title") or metadata.get("url") or source["filename"])[:300],
-                    "score": _score(chunk),
-                })
-                if len(results) >= limit:
-                    break
+                    "score": score,
+                }
+                dedupe_key = (content_hash, chunk_id, content_text[:120])
+                previous = deduped.get(dedupe_key)
+                if previous is None or ((score or -1.0) > (previous.get("score") or -1.0)):
+                    deduped[dedupe_key] = item
+
+            ranked = sorted(
+                deduped.values(),
+                key=lambda item: (item["score"] is not None, float(item["score"]) if item["score"] is not None else -1.0),
+                reverse=True,
+            )
+            results = ranked[:limit]
         self._audit_search(grant, query, [item["document_id"] for item in results])
         return {"results": results, "result_count": len(results), "calls_remaining": max(0, 20 - grant["call_count"] - 1)}
 
@@ -479,14 +723,56 @@ class KnowledgeService:
     def source_scope(self, event: Event) -> tuple[str, str]:
         return self.scope_for_event(event)
 
+    def list_workspace_summary(self) -> list[dict[str, Any]]:
+        rows = self.store.fetchall(
+            "SELECT b.workspace_slug, b.scope_type, b.scope_id, COUNT(DISTINCT b.content_hash) AS document_count, "
+            "MAX(b.updated_at) AS updated_at "
+            "FROM knowledge_workspace_bindings b "
+            "JOIN knowledge_documents d ON d.content_hash=b.content_hash "
+            "WHERE b.status='ready' AND d.engine_type='anythingllm' AND d.status='ready' "
+            "GROUP BY b.workspace_slug, b.scope_type, b.scope_id "
+            "ORDER BY CASE b.scope_type "
+            "WHEN 'admin_sensitive' THEN 0 WHEN 'internal' THEN 1 WHEN 'group' THEN 2 WHEN 'direct' THEN 3 ELSE 4 END, "
+            "b.workspace_slug ASC"
+        )
+        return [
+            {
+                "workspace_slug": str(row["workspace_slug"]),
+                "scope_type": str(row["scope_type"]),
+                "scope_id": str(row["scope_id"]),
+                "document_count": int(row["document_count"]),
+                "updated_at": str(row["updated_at"] or ""),
+            }
+            for row in rows
+        ]
+
     def summary(self) -> dict[str, Any]:
         rows = self.store.fetchall(
             "SELECT engine_type,status,COUNT(*) AS count FROM knowledge_documents GROUP BY engine_type,status"
         )
-        return {"configured": True, "provider": "anythingllm", "workspace": self.workspace_slug,
-                "documents": {row["status"] if row["engine_type"] == "anythingllm"
-                              else f"legacy_ragflow_{row['status']}": row["count"] for row in rows},
-                "max_file_bytes": self.settings.max_file_bytes}
+        unmigrated_row = self.store.fetchone(
+            "SELECT COUNT(*) AS count FROM knowledge_documents d "
+            "WHERE d.engine_type='anythingllm' AND d.status='ready' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM knowledge_workspace_bindings b "
+            "  WHERE b.content_hash=d.content_hash AND b.status='ready'"
+            ")"
+        )
+        workspaces = self.list_workspace_summary()
+        return {
+            "configured": True,
+            "provider": "anythingllm",
+            "isolation_mode": "multi_workspace",
+            "workspace": self.workspace_slug,
+            "workspaces": workspaces,
+            "unmigrated_documents": int(unmigrated_row["count"]) if unmigrated_row else 0,
+            "documents": {
+                row["status"] if row["engine_type"] == "anythingllm"
+                else f"legacy_ragflow_{row['status']}": row["count"]
+                for row in rows
+            },
+            "max_file_bytes": self.settings.max_file_bytes,
+        }
 
     def list_documents(self, limit: int = 100) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
@@ -520,10 +806,102 @@ class KnowledgeService:
         shares_by_hash: dict[str, list[dict[str, Any]]] = {}
         for row in share_rows:
             shares_by_hash.setdefault(row["target_id"], []).append(dict(row))
+        binding_rows = self.store.fetchall(
+            f"SELECT content_hash,workspace_slug,scope_type,scope_id FROM knowledge_workspace_bindings "
+            f"WHERE status='ready' AND content_hash IN ({placeholders}) ORDER BY workspace_slug ASC",
+            hashes,
+        )
+        workspaces_by_hash: dict[str, list[dict[str, str]]] = {}
+        for row in binding_rows:
+            workspaces_by_hash.setdefault(row["content_hash"], []).append({
+                "workspace_slug": str(row["workspace_slug"]),
+                "scope_type": str(row["scope_type"]),
+                "scope_id": str(row["scope_id"]),
+            })
         for doc in docs:
             doc["scopes"] = scopes_by_hash.get(doc["content_hash"], [])
             doc["shares"] = shares_by_hash.get(doc["content_hash"], [])
+            doc["workspaces"] = workspaces_by_hash.get(doc["content_hash"], [])
         return docs
+
+    def _desired_workspaces_for_document(self, content_hash: str, *, is_sensitive: bool) -> dict[str, tuple[str, str]]:
+        if is_sensitive:
+            admin_slug = self.workspace_slug_for_scope("admin", "admin", sensitive=True)
+            return {admin_slug: ("admin_sensitive", "admin")}
+        desired: dict[str, tuple[str, str]] = {}
+        src_rows = self.store.fetchall(
+            "SELECT DISTINCT scope_type,scope_id FROM knowledge_sources WHERE content_hash=?",
+            (content_hash,),
+        )
+        for row in src_rows:
+            st, sid = str(row["scope_type"]), str(row["scope_id"])
+            slug = self.workspace_slug_for_scope(st, sid, sensitive=False)
+            desired[slug] = (st, sid)
+        share_rows = self.store.fetchall(
+            "SELECT DISTINCT target_scope_type,target_scope_id FROM knowledge_shares "
+            "WHERE target_kind='document' AND target_id=?",
+            (content_hash,),
+        )
+        for row in share_rows:
+            st, sid = str(row["target_scope_type"]), str(row["target_scope_id"])
+            slug = self.workspace_slug_for_scope(st, sid, sensitive=False)
+            desired[slug] = (st, sid)
+        return desired
+
+    def reconcile_workspace_bindings(self) -> dict[str, Any]:
+        """Idempotently mount/unmount ready documents into their isolated AnythingLLM workspaces without re-OCR."""
+        sensitive_hashes = self._sensitive_hashes()
+        docs = self.store.fetchall(
+            "SELECT content_hash,anythingllm_location FROM knowledge_documents "
+            "WHERE engine_type='anythingllm' AND status='ready' "
+            "AND anythingllm_location IS NOT NULL AND anythingllm_location != ''"
+        )
+        mounted = 0
+        unmounted = 0
+        errors: list[dict[str, str]] = []
+        with self._ingest_lock:
+            for doc in docs:
+                content_hash = str(doc["content_hash"])
+                location = str(doc["anythingllm_location"])
+                desired = self._desired_workspaces_for_document(
+                    content_hash, is_sensitive=(content_hash in sensitive_hashes)
+                )
+                current_rows = self.store.fetchall(
+                    "SELECT workspace_slug FROM knowledge_workspace_bindings WHERE content_hash=?",
+                    (content_hash,),
+                )
+                current_slugs = {str(r["workspace_slug"]) for r in current_rows}
+                for slug, (st, sid) in desired.items():
+                    try:
+                        if self._mount_document_to_workspace(
+                            content_hash, location, slug, scope_type=st, scope_id=sid
+                        ):
+                            mounted += 1
+                    except Exception as error:
+                        errors.append({
+                            "document_id": content_hash,
+                            "workspace": slug,
+                            "action": "mount",
+                            "error": type(error).__name__,
+                        })
+                for stale_slug in sorted(current_slugs - set(desired.keys())):
+                    try:
+                        if self._unmount_document_from_workspace(content_hash, location, stale_slug):
+                            unmounted += 1
+                    except Exception as error:
+                        errors.append({
+                            "document_id": content_hash,
+                            "workspace": stale_slug,
+                            "action": "unmount",
+                            "error": type(error).__name__,
+                        })
+        return {
+            "documents_checked": len(docs),
+            "mounted": mounted,
+            "unmounted": unmounted,
+            "workspaces": self.list_workspace_summary(),
+            "errors": errors,
+        }
 
     def is_downward_compat_enabled(self) -> bool:
         row = self.store.fetchone(
@@ -546,10 +924,22 @@ class KnowledgeService:
             raise ValueError("target_id and target_scope_id are required")
         share_id = f"share-{secrets.token_hex(12)}"
         now = _now()
+        doc_location: str | None = None
+        doc_is_sensitive = False
         with self.store.transaction() as connection:
             if target_kind == "document":
-                if not connection.execute("SELECT 1 FROM knowledge_documents WHERE content_hash=?", (cleaned_id,)).fetchone():
+                doc_row = connection.execute(
+                    "SELECT engine_type,status,anythingllm_location FROM knowledge_documents WHERE content_hash=?",
+                    (cleaned_id,),
+                ).fetchone()
+                if doc_row is None:
                     raise ValueError(f"document not found: {cleaned_id}")
+                if doc_row["engine_type"] == "anythingllm" and doc_row["status"] == "ready" and doc_row["anythingllm_location"]:
+                    doc_location = str(doc_row["anythingllm_location"])
+                doc_is_sensitive = connection.execute(
+                    "SELECT 1 FROM knowledge_sources WHERE content_hash=? AND sensitive=1 LIMIT 1",
+                    (cleaned_id,),
+                ).fetchone() is not None
             else:
                 if not connection.execute("SELECT 1 FROM attachments WHERE attachment_id=?", (cleaned_id,)).fetchone():
                     raise ValueError(f"attachment not found: {cleaned_id}")
@@ -571,20 +961,59 @@ class KnowledgeService:
                 "INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES (?,?,?,?,?)",
                 ("knowledge_share", row["share_id"], "shared", self.store.encode(dict(row)), now),
             )
-            return dict(row)
+            result = dict(row)
+        if target_kind == "document" and doc_location and not doc_is_sensitive:
+            target_slug = self.workspace_slug_for_scope(target_scope_type, target_scope_id, sensitive=False)
+            with self._ingest_lock:
+                self._mount_document_to_workspace(
+                    cleaned_id,
+                    doc_location,
+                    target_slug,
+                    scope_type=target_scope_type,
+                    scope_id=target_scope_id,
+                )
+        return result
 
     def unshare_item(self, share_id: str) -> bool:
         now = _now()
+        removed_share: dict[str, Any] | None = None
+        doc_location: str | None = None
         with self.store.transaction() as connection:
-            row = connection.execute("SELECT 1 FROM knowledge_shares WHERE share_id=?", (share_id,)).fetchone()
+            row = connection.execute(
+                "SELECT share_id,target_kind,target_id,target_scope_type,target_scope_id "
+                "FROM knowledge_shares WHERE share_id=?",
+                (share_id,),
+            ).fetchone()
             if row is None:
                 return False
+            removed_share = dict(row)
+            if removed_share["target_kind"] == "document":
+                doc_row = connection.execute(
+                    "SELECT anythingllm_location FROM knowledge_documents "
+                    "WHERE content_hash=? AND engine_type='anythingllm' AND status='ready'",
+                    (removed_share["target_id"],),
+                ).fetchone()
+                if doc_row is not None and doc_row["anythingllm_location"]:
+                    doc_location = str(doc_row["anythingllm_location"])
             connection.execute("DELETE FROM knowledge_shares WHERE share_id=?", (share_id,))
             connection.execute(
                 "INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES (?,?,?,?,?)",
                 ("knowledge_share", share_id, "unshared", "{}", now),
             )
-            return True
+        if removed_share and removed_share["target_kind"] == "document" and doc_location:
+            doc_hash = str(removed_share["target_id"])
+            target_slug = self.workspace_slug_for_scope(
+                str(removed_share["target_scope_type"]),
+                str(removed_share["target_scope_id"]),
+                sensitive=False,
+            )
+            with self._ingest_lock:
+                desired = self._desired_workspaces_for_document(
+                    doc_hash, is_sensitive=(doc_hash in self._sensitive_hashes())
+                )
+                if target_slug not in desired:
+                    self._unmount_document_from_workspace(doc_hash, doc_location, target_slug)
+        return True
 
     def list_shares(self, *, target_id: str | None = None) -> list[dict[str, Any]]:
         if target_id:
