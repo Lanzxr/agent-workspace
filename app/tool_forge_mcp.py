@@ -1,3 +1,7 @@
+# Copyright 2026 Lanzxr
+# Licensed under the Company Agent Open Source License (Apache-2.0 with Additional Conditions).
+# See LICENSE and NOTICE in the repository root for full terms.
+
 from __future__ import annotations
 
 import hmac
