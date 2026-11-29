@@ -24,12 +24,17 @@ from app.workspace import WorkspaceManager
 class FakeAnythingLLM:
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
+        self.location_to_hash: dict[str, str] = {}
+        self.workspace_docs: dict[str, list[str]] = {}
+        self.score_by_hash: dict[str, float] = {}
         self.uploads = 0
+        self.embed_updates: list[tuple[str, list[str], list[str]]] = []
         self.search_calls: list[tuple[str, str]] = []
         self.fail_upload = False
         self.search_result_text: str | None = None
 
     def ensure_workspace(self, _slug: str) -> str:
+        self.workspace_docs.setdefault(_slug, [])
         return _slug
 
     def upload_document(self, path: Path, filename: str, *, workspaces: list[str], source_hash: str,
@@ -39,15 +44,54 @@ class FakeAnythingLLM:
         if source_hash not in self.files:
             self.uploads += 1
         self.files[source_hash] = path.read_bytes()
+        location = f"custom-documents/{source_hash}.txt"
+        self.location_to_hash[location] = source_hash
+        for ws in workspaces:
+            docs = self.workspace_docs.setdefault(ws, [])
+            if source_hash not in docs:
+                docs.append(source_hash)
         self.upload_extensions = getattr(self, "upload_extensions", []) + [parser_extension]
-        return f"custom-documents/{source_hash}.txt"
+        return location
+
+    def update_workspace_embeddings(self, workspace_slug: str, *, adds=(), deletes=()) -> dict:
+        add_list = list(adds)
+        del_list = list(deletes)
+        self.embed_updates.append((workspace_slug, add_list, del_list))
+        docs = self.workspace_docs.setdefault(workspace_slug, [])
+        for loc in add_list:
+            digest = self.location_to_hash.get(loc)
+            if digest and digest not in docs:
+                docs.append(digest)
+        for loc in del_list:
+            digest = self.location_to_hash.get(loc)
+            if digest and digest in docs:
+                docs.remove(digest)
+        return {"workspace": {"slug": workspace_slug}}
 
     def search(self, workspace_slug: str, query: str, *, limit: int = 8) -> list[dict]:
         self.search_calls.append((workspace_slug, query))
-        return ([{"id": "chunk-1", "text": self.search_result_text or value.decode("utf-8", errors="replace"),
-                  "metadata": {"docSource": f"custom-documents/ca-{digest}-{digest}.txt", "title": f"ca-{digest}.txt",
-                               "page": 1}, "score": 0.9} for digest, value in list(self.files.items())[:limit]]
-                + [{"id": "foreign", "text": "must be filtered", "metadata": {"docSource": "foreign"}}])
+        doc_hashes = list(self.workspace_docs.get(workspace_slug, []))
+        scored = sorted(
+            doc_hashes,
+            key=lambda digest: self.score_by_hash.get(digest, 0.9),
+            reverse=True,
+        )[:limit]
+        return (
+            [
+                {
+                    "id": f"chunk-{digest[:8]}",
+                    "text": self.search_result_text or self.files[digest].decode("utf-8", errors="replace"),
+                    "metadata": {
+                        "docSource": f"custom-documents/ca-{digest}-{digest}.txt",
+                        "title": f"ca-{digest}.txt",
+                        "page": 1,
+                    },
+                    "score": self.score_by_hash.get(digest, 0.9),
+                }
+                for digest in scored
+            ]
+            + [{"id": "foreign", "text": "must be filtered", "metadata": {"docSource": "foreign"}}]
+        )
 
 
 class KnowledgeServiceTests(unittest.TestCase):
@@ -322,6 +366,155 @@ class KnowledgeServiceTests(unittest.TestCase):
             self.service.read_attachment_with_grant(emp_dm_grant, "att-secret-1")
         listed_att_ids = {a["attachment_id"] for a in self.service.list_attachments_with_grant(emp_dm_grant)["attachments"]}
         self.assertNotIn("att-secret-1", listed_att_ids)
+
+    def test_multi_workspace_sharding_prevents_topk_starvation_and_isolates_rooms(self) -> None:
+        from app.identity import IdentityRegistry
+        identities = IdentityRegistry(self.store)
+        emp = identities.create_user("Employee Alice", role="employee")
+        identities.update_group(source_type="qq.group", source_id="client-a", tier="client_group")
+        identities.update_group(source_type="qq.group", source_id="client-b", tier="client_group")
+
+        # Flood internal workspace with 25 high-similarity docs (score 0.99)
+        for idx in range(25):
+            doc = self.service.ingest_internal_text(
+                actor_id=emp.user_id,
+                title=f"internal-spec-{idx}",
+                text=f"internal pricing rule #{idx} confidential",
+            )
+            self.client.score_by_hash[doc["document_id"]] = 0.99
+
+        # Client group A uploads 1 doc with lower similarity (score 0.72)
+        client_a_doc = self.ingest(
+            self.event("ca-up", source_type="qq.group", source_id="client-a", actor_id="cust-a"),
+            "client_a_brief.txt",
+            "client A project delivery timeline",
+        )
+        self.client.score_by_hash[client_a_doc["document_id"]] = 0.72
+
+        # Client group B uploads 1 doc
+        client_b_doc = self.ingest(
+            self.event("cb-up", source_type="qq.group", source_id="client-b", actor_id="cust-b"),
+            "client_b_brief.txt",
+            "client B unrelated contract",
+        )
+
+        # In a single-workspace design, topN=3 would return 3 internal docs and leave client-a with 0 hits.
+        # With multi-workspace sharding, client-a ONLY queries its own room and achieves 100% recall!
+        self.client.search_calls.clear()
+        grant_a = self.service.issue_grant(self.event("ca-q", source_type="qq.group", source_id="client-a", actor_id="cust-a"))
+        res_a = self.service.search_with_grant(grant_a, "delivery timeline", limit=3)
+        self.assertEqual([r["document_id"] for r in res_a["results"]], [client_a_doc["document_id"]])
+        expected_slug_a = self.service.workspace_slug_for_scope("group", "client-a", sensitive=False)
+        self.assertEqual([slug for slug, _ in self.client.search_calls], [expected_slug_a])
+
+        # Client B never touches internal or client-a rooms
+        self.client.search_calls.clear()
+        grant_b = self.service.issue_grant(self.event("cb-q", source_type="qq.group", source_id="client-b", actor_id="cust-b"))
+        res_b = self.service.search_with_grant(grant_b, "contract", limit=3)
+        self.assertEqual([r["document_id"] for r in res_b["results"]], [client_b_doc["document_id"]])
+        expected_slug_b = self.service.workspace_slug_for_scope("group", "client-b", sensitive=False)
+        self.assertEqual([slug for slug, _ in self.client.search_calls], [expected_slug_b])
+
+        # Verify summary reports isolated workspaces cleanly
+        summary = self.service.summary()
+        self.assertEqual(summary["isolation_mode"], "multi_workspace")
+        self.assertEqual(summary["unmigrated_documents"], 0)
+        ws_map = {w["workspace_slug"]: w["document_count"] for w in summary["workspaces"]}
+        self.assertEqual(ws_map[self.service.workspace_slug_for_scope("internal", "company")], 25)
+        self.assertEqual(ws_map[expected_slug_a], 1)
+        self.assertEqual(ws_map[expected_slug_b], 1)
+
+    def test_share_unshare_and_sensitive_quarantine_sync_workspace_embeddings(self) -> None:
+        from app.identity import IdentityRegistry
+        identities = IdentityRegistry(self.store)
+        emp = identities.create_user("Employee Carol", role="employee")
+        identities.update_group(source_type="qq.group", source_id="client-share", tier="client_group")
+
+        # Internal doc initially lives ONLY in internal room
+        int_doc = self.service.ingest_internal_text(
+            actor_id=emp.user_id, title="public-faq", text="approved external onboarding guide",
+        )
+        client_slug = self.service.workspace_slug_for_scope("group", "client-share")
+        internal_slug = self.service.workspace_slug_for_scope("internal", "company")
+        self.assertIn(int_doc["document_id"], self.client.workspace_docs[internal_slug])
+        self.assertNotIn(int_doc["document_id"], self.client.workspace_docs.get(client_slug, []))
+
+        # Explicit share mounts doc into client-share room immediately
+        share = self.service.share_item(
+            target_kind="document",
+            target_id=int_doc["document_id"],
+            target_scope_type="group",
+            target_scope_id="client-share",
+            created_by="administrator",
+        )
+        self.assertIn(int_doc["document_id"], self.client.workspace_docs[client_slug])
+        grant_c = self.service.issue_grant(self.event("cs-q1", source_type="qq.group", source_id="client-share", actor_id="cust-1"))
+        self.assertEqual(
+            [r["document_id"] for r in self.service.search_with_grant(grant_c, "onboarding")["results"]],
+            [int_doc["document_id"]],
+        )
+
+        # Unshare physically unmounts doc from client-share room (while keeping it in internal room)
+        self.assertTrue(self.service.unshare_item(share["share_id"]))
+        self.assertNotIn(int_doc["document_id"], self.client.workspace_docs.get(client_slug, []))
+        self.assertIn(int_doc["document_id"], self.client.workspace_docs[internal_slug])
+        self.assertEqual(self.service.search_with_grant(grant_c, "onboarding")["result_count"], 0)
+
+        # Sensitive quarantine: if a file is uploaded first as normal text in a group, then uploaded as .env,
+        # it must be evicted from the group workspace and isolated strictly into admin-sensitive.
+        normal_first = self.ingest(
+            self.event("norm-1", source_type="qq.group", source_id="client-share", actor_id="cust-1"),
+            "plain.txt",
+            "APP_MODE=production",
+        )
+        self.assertFalse(normal_first["sensitive"])
+        self.assertIn(normal_first["document_id"], self.client.workspace_docs.get(client_slug, []))
+        self.ingest(
+            self.event("env-2", source_type="qq.group", source_id="client-share", actor_id="cust-1"),
+            ".env",
+            "APP_MODE=production",
+        )
+        admin_slug = self.service.workspace_slug_for_scope("admin", "admin", sensitive=True)
+        self.assertNotIn(normal_first["document_id"], self.client.workspace_docs.get(client_slug, []))
+        self.assertIn(normal_first["document_id"], self.client.workspace_docs.get(admin_slug, []))
+
+    def test_legacy_unmigrated_documents_fallback_and_reconcile_cleanly(self) -> None:
+        # Simulate a legacy document that existed in <prefix>-library before workspace sharding
+        doc = self.ingest(self.event("leg-1", source_type="qq.group", source_id="legacy-grp", actor_id="u-1"),
+                          "legacy.txt", "historical specification from single workspace")
+        doc_hash = doc["document_id"]
+        target_slug = self.service.workspace_slug_for_scope("group", "legacy-grp")
+
+        # Move it manually back to legacy workspace and clear binding table to mimic pre-upgrade DB
+        self.client.workspace_docs[self.service.workspace_slug] = [doc_hash]
+        self.client.workspace_docs[target_slug] = []
+        with self.store.transaction() as conn:
+            conn.execute("DELETE FROM knowledge_workspace_bindings WHERE content_hash=?", (doc_hash,))
+
+        self.assertEqual(self.service.summary()["unmigrated_documents"], 1)
+        # Before reconciliation, legacy fallback still retrieves the document cleanly
+        grant = self.service.issue_grant(self.event("leg-q", source_type="qq.group", source_id="legacy-grp", actor_id="u-1"))
+        self.assertEqual(
+            [r["document_id"] for r in self.service.search_with_grant(grant, "historical")["results"]],
+            [doc_hash],
+        )
+
+        # Reconcile mounts it into the isolated group workspace with zero re-uploads
+        uploads_before = self.client.uploads
+        rec = self.service.reconcile_workspace_bindings()
+        self.assertEqual(self.client.uploads, uploads_before)
+        self.assertEqual(rec["mounted"], 1)
+        self.assertEqual(rec["errors"], [])
+        self.assertEqual(self.service.summary()["unmigrated_documents"], 0)
+        self.assertIn(doc_hash, self.client.workspace_docs[target_slug])
+
+        # After reconciliation, search queries ONLY the isolated room (never legacy -library)
+        self.client.search_calls.clear()
+        self.assertEqual(
+            [r["document_id"] for r in self.service.search_with_grant(grant, "historical")["results"]],
+            [doc_hash],
+        )
+        self.assertEqual([slug for slug, _ in self.client.search_calls], [target_slug])
 
 
 class KnowledgeApiTests(unittest.TestCase):

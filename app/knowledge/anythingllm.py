@@ -5,8 +5,9 @@ import json
 import mimetypes
 import secrets
 import shutil
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -32,21 +33,51 @@ class AnythingLLMClient:
         self.base_url = base_url.rstrip("/")
         self._parsed, self._api_key, self.timeout = parsed, api_key, timeout
         self._opener = build_opener(_NoRedirect())
+        self._workspace_lock = threading.Lock()
+        self._known_workspaces: set[str] = set()
 
     def list_workspaces(self) -> list[dict[str, Any]]:
         body = self._request_json("GET", "/api/v1/workspaces")
         values = body.get("workspaces", [])
-        return [item for item in values if isinstance(item, dict)] if isinstance(values, list) else []
+        workspaces = [item for item in values if isinstance(item, dict)] if isinstance(values, list) else []
+        with self._workspace_lock:
+            self._known_workspaces.update(
+                str(item["slug"]) for item in workspaces if isinstance(item.get("slug"), str) and item["slug"]
+            )
+        return workspaces
 
     def ensure_workspace(self, slug: str) -> str:
+        with self._workspace_lock:
+            if slug in self._known_workspaces:
+                return slug
         if any(item.get("slug") == slug for item in self.list_workspaces()):
+            with self._workspace_lock:
+                self._known_workspaces.add(slug)
             return slug
         body = self._request_json("POST", "/api/v1/workspace/new", {"name": slug})
         workspace = body.get("workspace")
         actual = workspace.get("slug") if isinstance(workspace, dict) else None
         if actual != slug:
             raise AnythingLLMError("AnythingLLM did not create the requested workspace slug")
+        with self._workspace_lock:
+            self._known_workspaces.add(actual)
         return actual
+
+    def update_workspace_embeddings(
+        self,
+        workspace_slug: str,
+        *,
+        adds: Sequence[str] = (),
+        deletes: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        add_list = [str(item).strip() for item in adds if isinstance(item, str) and item.strip()]
+        del_list = [str(item).strip() for item in deletes if isinstance(item, str) and item.strip()]
+        if not add_list and not del_list:
+            return {}
+        if add_list:
+            self.ensure_workspace(workspace_slug)
+        path = f"/api/v1/workspace/{quote(workspace_slug, safe='')}/update-embeddings"
+        return self._request_json("POST", path, {"adds": add_list, "deletes": del_list})
 
     def upload_document(self, path: Path, filename: str, *, workspaces: list[str], source_hash: str,
                         parser_extension: str | None = None) -> str:
@@ -102,7 +133,7 @@ class AnythingLLMClient:
 
     def search(self, workspace_slug: str, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
         path = f"/api/v1/workspace/{quote(workspace_slug, safe='')}/vector-search"
-        body = self._request_json("POST", path, {"query": query, "topN": max(1, min(limit, 20))})
+        body = self._request_json("POST", path, {"query": query, "topN": max(1, min(limit, 40))})
         results = body.get("results", [])
         return [item for item in results if isinstance(item, dict)] if isinstance(results, list) else []
 

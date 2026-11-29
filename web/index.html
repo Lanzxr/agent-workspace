@@ -280,6 +280,18 @@
       <div id="shareTable"></div>
     </div>
 
+    <div class="card">
+      <div class="bar" style="margin:0 0 6px;justify-content:space-between">
+        <h2 style="margin:0">向量知识库物理隔离房间（AnythingLLM Multi-Workspace）</h2>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span id="kbIsolationBadge" class="chip">未配置</span>
+          <button class="sm primary" id="reconcileKbWorkspacesBtn">一键归类旧文件</button>
+        </div>
+      </div>
+      <p class="hint" style="margin:0 0 8px">按权限边界将向量索引物理拆分为独立房间（<strong>机密房间</strong> / <strong>公司内部房间</strong> / <strong>各客户群专属房间</strong> / <strong>私聊专属房间</strong>），原件与 OCR 仅处理一次；客户群检索只进本群房间，避免内部大文档挤占检索名额。</p>
+      <div id="kbWorkspacesTable"></div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <h3 style="margin-top:0">已入库文档清单</h3>
@@ -1088,14 +1100,47 @@ function renderGroupsAndKnowledge(groups, kData, globalCompat) {
     }).join('')}</tbody></table></div>`;
   }
 
+  const kbWs = kData.workspaces || [];
+  const unmigrated = Number(kData.unmigrated_documents || 0);
+  if (!kData.configured) {
+    $('kbIsolationBadge').className = 'chip';
+    $('kbIsolationBadge').textContent = '知识库未配置';
+    $('reconcileKbWorkspacesBtn').disabled = true;
+    $('kbWorkspacesTable').innerHTML = '<p class="muted">当前未配置 AnythingLLM 长期资料库。</p>';
+  } else {
+    $('reconcileKbWorkspacesBtn').disabled = false;
+    $('kbIsolationBadge').className = `chip ${unmigrated > 0 ? 'warn' : 'done'}`;
+    $('kbIsolationBadge').textContent = unmigrated > 0
+      ? `已隔离 ${kbWs.length} 个房间 · 待归类旧文件 ${unmigrated} 篇`
+      : `物理分房间已生效 · ${kbWs.length} 个活跃房间`;
+    if (!kbWs.length) {
+      $('kbWorkspacesTable').innerHTML = unmigrated > 0
+        ? `<p class="muted">检测到 ${unmigrated} 篇历史文档尚未归类到独立隔离房间，请点击右上角「一键归类旧文件」（无需重传与重复 OCR）。</p>`
+        : '<p class="muted">暂无已入库文档；首次上传文件后会自动按权限创建对应独立房间。</p>';
+    } else {
+      const roomLabel = (st, sid) => {
+        if (st === 'admin_sensitive') return '<span class="chip l3">机密房间 (仅 L3 管理员)</span>';
+        if (st === 'internal') return '<span class="chip l2">公司内部房间 (L2/L3)</span>';
+        return scopeBadge(st, sid);
+      };
+      $('kbWorkspacesTable').innerHTML = `<div class="table-wrap"><table><thead><tr><th>房间归属</th><th>AnythingLLM Workspace</th><th>文档数</th><th>最近同步</th></tr></thead><tbody>${kbWs.map(w => `
+        <tr>
+          <td>${roomLabel(w.scope_type, w.scope_id)}</td>
+          <td><code>${esc(w.workspace_slug)}</code></td>
+          <td><strong>${esc(w.document_count)}</strong> 篇</td>
+          <td><small>${esc(fmtTime(w.updated_at))}</small></td>
+        </tr>`).join('')}</tbody></table></div>`;
+    }
+  }
+
   const docs = kData.items || [];
   if (!docs.length) {
     $('docsTable').innerHTML = '<p class="muted">暂无已入库文档。</p>';
   } else {
-    $('docsTable').innerHTML = `<div class="table-wrap"><table><thead><tr><th>文档名</th><th>归属来源</th><th>状态</th><th></th></tr></thead><tbody>${docs.map(d => `
+    $('docsTable').innerHTML = `<div class="table-wrap"><table><thead><tr><th>文档名</th><th>归属来源与隔离房间</th><th>状态</th><th></th></tr></thead><tbody>${docs.map(d => `
       <tr>
         <td><strong>${esc(d.canonical_filename)}</strong><br><small>${esc(fmtBytes(d.size_bytes))} · <code>${esc(d.document_id.slice(0, 12))}</code></small></td>
-        <td>${(d.scopes || []).map(sc => scopeBadge(sc.scope_type, sc.scope_id)).join(' ') || '<span class="muted">-</span>'}</td>
+        <td>${(d.scopes || []).map(sc => scopeBadge(sc.scope_type, sc.scope_id)).join(' ') || '<span class="muted">-</span>'}${(d.workspaces || []).length ? `<br><small class="muted">房间: ${(d.workspaces || []).map(w => `<code>${esc(w.workspace_slug)}</code>`).join(' ')}</small>` : ''}</td>
         <td>${chip(d.status, d.status)}</td>
         <td><button class="sm" data-pick-share-kind="document" data-pick-share-id="${esc(d.document_id)}">分享</button></td>
       </tr>`).join('')}</tbody></table></div>`;
@@ -1648,6 +1693,21 @@ $('shareDocBtn').onclick = () => runAction(async () => {
   });
   $('shareNote').value = '';
 }, '跨区显式授权已添加');
+
+$('reconcileKbWorkspacesBtn').onclick = async () => {
+  const btn = $('reconcileKbWorkspacesBtn');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/knowledge/reconcile-workspaces', 'POST', {});
+    const errPart = (res.errors || []).length ? `，失败 ${res.errors.length} 项` : '';
+    showToast(`归类同步完成：检查 ${res.documents_checked} 篇，新挂载 ${res.mounted} 项，卸载 ${res.unmounted} 项${errPart}`, (res.errors || []).length ? 'err' : 'ok');
+    await refresh();
+  } catch (e) {
+    showToast('归类同步失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 $('groups').addEventListener('click', e => {
   const pick = e.target.closest('button[data-pick-share-id]');

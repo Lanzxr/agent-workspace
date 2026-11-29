@@ -178,7 +178,7 @@ TMPDIR=~/.cache/company-agent-test-tmp python -m unittest discover -s tests -v
 - [x] QQ / 企业微信（WSS 长连接 + AES 媒体解密分片上传）双渠道接入与群聊静默旁听分流
 - [x] Tool Forge 动态工具工坊（离线 `python_plugin` / `shared_script` 与联网 `http_api`）自然语言全链路闭环
 - [x] Web 控制台可视化热配置（主备模型、QQ/企微凭据）与孤儿任务自动回收
-- [ ] **分层知识库物理分库（Multi-Workspace Sharding）**：消除单向量库下高权限文档对低权限群聊的 Top-K 召回挤占
+- [x] **分层知识库物理分库（Multi-Workspace Sharding）**：消除单向量库下高权限文档对低权限群聊的 Top-K 召回挤占
 - [ ] **结构化防投毒长期记忆（Scoped Structured Memory）**：分区沉淀团队业务口径、偏好与历史纠错教训，隔离外部不可信文本
 - [ ] **写入型动态工具（`mutating`）执行前二次确认卡**与渐进式 SOP 技能披露
 - [ ] **一键 Docker Compose 编排封装**与更细粒度的 cgroup 沙箱资源配额
